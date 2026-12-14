@@ -11,6 +11,7 @@ import argparse
 import logging
 import os
 import copy
+from tqdm import tqdm
 from math import *
 import random
 import json
@@ -564,8 +565,11 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
 
     logger.info('Training network %s with AdamW' % str(net_id))
 
-    train_acc = compute_accuracy(net, train_dataloader, moon_model=False, device=device)
-    test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, moon_model=False, device=device)
+    # RESTORE-ME: per-client pre-training evals -- logging only, not needed by the algorithm
+    # train_acc = compute_accuracy(net, train_dataloader, moon_model=False, device=device)
+    # test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, moon_model=False, device=device)
+    train_acc = 0.0
+    test_acc = 0.0
 
     logger.info('>> Pre-Training Training accuracy: {}'.format(train_acc))
     logger.info('>> Pre-Training Test accuracy: {}'.format(test_acc))
@@ -663,9 +667,12 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
     if net_id % 10 == 0:
         logger.info('norm: %f, loss: %f' % (norm, total_loss))
 
+    # RESTORE-ME: per-client post-training evals -- logging only, not needed by the algorithm
     # Compute accuracy
-    train_acc = compute_accuracy(net, train_dataloader, device=device)
-    test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, device=device)
+    # train_acc = compute_accuracy(net, train_dataloader, device=device)
+    # test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, device=device)
+    train_acc = 0.0
+    test_acc = 0.0
     
     logger.info('>> Training accuracy: {}'.format(train_acc))
     logger.info('>> Test accuracy: {}'.format(test_acc))
@@ -677,8 +684,11 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     
     logger.info('Training network %s with Sophia' % str(net_id))
 
-    train_acc = compute_accuracy(net, train_dataloader, moon_model=False, device=device)
-    test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, moon_model=False, device=device)
+    # RESTORE-ME: per-client pre-training evals -- logging only, not needed by the algorithm
+    # train_acc = compute_accuracy(net, train_dataloader, moon_model=False, device=device)
+    # test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, moon_model=False, device=device)
+    train_acc = 0.0
+    test_acc = 0.0
 
     logger.info('>> Pre-Training Training accuracy: {}'.format(train_acc))
     logger.info('>> Pre-Training Test accuracy: {}'.format(test_acc))
@@ -774,9 +784,12 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     # if net_id % 10 == 0:
     #     logger.info('norm: %f, loss: %f' % (norm, total_loss))
         
+    # RESTORE-ME: per-client post-training evals -- logging only, not needed by the algorithm
     # Post-training evaluation
-    train_acc = compute_accuracy(net, train_dataloader, device=device)
-    test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, device=device)
+    # train_acc = compute_accuracy(net, train_dataloader, device=device)
+    # test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, device=device)
+    train_acc = 0.0
+    test_acc = 0.0
     
     logger.info('>> Training accuracy: {}'.format(train_acc))
     logger.info('>> Test accuracy: {}'.format(test_acc))
@@ -788,8 +801,11 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     
     logger.info('Training network %s with Muon' % str(net_id))
 
-    train_acc = compute_accuracy(net, train_dataloader, moon_model=False, device=device)
-    test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, moon_model=False, device=device)
+    # RESTORE-ME: per-client pre-training evals -- logging only, not needed by the algorithm
+    # train_acc = compute_accuracy(net, train_dataloader, moon_model=False, device=device)
+    # test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, moon_model=False, device=device)
+    train_acc = 0.0
+    test_acc = 0.0
 
     logger.info('>> Pre-Training Training accuracy: {}'.format(train_acc))
     logger.info('>> Pre-Training Test accuracy: {}'.format(test_acc))
@@ -891,9 +907,12 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     # if net_id % 10 == 0:
     #     logger.info('norm: %f, loss: %f' % (norm, total_loss))
     
+    # RESTORE-ME: per-client post-training evals -- logging only, not needed by the algorithm
     # Compute accuracy
-    train_acc = compute_accuracy(net, train_dataloader, device=device)
-    test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, device=device)
+    # train_acc = compute_accuracy(net, train_dataloader, device=device)
+    # test_acc, conf_matrix = compute_accuracy(net, test_dataloader, get_confusion_matrix=True, device=device)
+    train_acc = 0.0
+    test_acc = 0.0
     
     logger.info('>> Training accuracy: {}'.format(train_acc))
     logger.info('>> Test accuracy: {}'.format(test_acc))
@@ -1060,7 +1079,8 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
     d_list = []
     n_list = []
     global_model.to(device)
-    for net_id, net in nets.items():
+    client_bar = tqdm(nets.items(), total=len(nets), desc="clients", position=1, leave=False, mininterval=1)
+    for net_id, net in client_bar:
         if net_id not in selected:
             continue
         dataidxs = net_dataidx_map[net_id]
@@ -1494,7 +1514,8 @@ if __name__ == '__main__':
         m = {} 
         v = {}
 
-        for round in range(args.comm_round):
+        round_bar = tqdm(range(args.comm_round), desc="%s/%s" % (args.dataset, args.partition), position=0, mininterval=1)
+        for round in round_bar:
             logger.info("in comm round:" + str(round))
 
             arr = np.arange(args.n_parties)
@@ -1569,6 +1590,7 @@ if __name__ == '__main__':
 
             logger.info('>> Global Model Train accuracy: %f' % train_acc)
             logger.info('>> Global Model Test accuracy: %f' % test_acc)
+            round_bar.set_postfix(test_acc="%.4f" % test_acc)
 
     elif args.alg == 'fednova':
         logger.info("Initializing nets")

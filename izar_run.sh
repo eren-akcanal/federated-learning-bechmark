@@ -9,7 +9,7 @@ mkdir -p "$SCRIPT_DIR" "$LOG_BASE"
 
 # Base arguments that don't change
 MODEL="simple-cnn"
-DATASET="fmnist"
+DATASET="mnist"
 ALG="fedadamw"
 BATCH_SIZE=64
 EPOCHS=10
@@ -34,8 +34,8 @@ NOISES=(0 0 0)
 
 
 # LRS=(0.1 0.05 0.01 0.005 0.001 0.0005 0.0001)
-LRS=(0.001)
-SEEDS=(0 1 2)
+LRS=(0.001)
+SEEDS=(0 1 2 3 4)
 # SEED=0
 
 
