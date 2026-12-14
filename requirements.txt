@@ -1,7 +1,7 @@
-scikit-learn==0.22.1
-numpy==1.18.1
-scipy==1.4.1
-torch==1.1.0
-torchvision==0.3.0
-pandas==0.24.2
-requests==2.23.0
+scikit-learn==1.7.2
+numpy==2.2.6
+scipy==1.15.3
+torch==2.9.0
+torchvision==0.24.0
+pandas==2.3.3
+requests==2.34.2
