@@ -27,3 +27,7 @@ data/
 slurm*
 theory/pdfs
 theory/texts
+logs*
+fig*
+**/mnist_scripts
+visualize_*
