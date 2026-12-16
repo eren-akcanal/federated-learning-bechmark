@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "federated-learning-benchmark"
+version = "0.1.0"
+description = "Benchmark for federated learning algorithms under non-IID data distribution scenarios (NIID-Bench)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "scikit-learn==1.7.2",
+    "numpy==2.2.6",
+    "scipy==1.15.3",
+    "torch==2.9.0",
+    "torchvision==0.24.0",
+    "pandas==2.3.3",
+    "requests==2.34.2",
+    "tqdm==4.67.1",
+]
+
+[tool.setuptools]
+# Flat, script-style research repo: top-level modules plus the two sub-packages.
+py-modules = [
+    "aggregate_logs",
+    "config",
+    "datasets",
+    "experiments",
+    "model",
+    "partition",
+    "resnetcifar",
+    "utils",
+    "vggmodel",
+]
+packages = ["models", "optimizer"]

@@ -561,7 +561,7 @@ def train_net_moon(net_id, net, global_net, previous_nets, train_dataloader, tes
     logger.info(' ** Training complete **')
     return train_acc, test_acc
 
-def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, momen_m, momen_v, device, step):
+def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
 
     logger.info('Training network %s with AdamW' % str(net_id))
 
@@ -578,17 +578,14 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
     net.load_state_dict(global_net.state_dict())
     net.to(device)
 
-    # Initialize momen_m if empty
-    if not momen_m:
-        momen_m = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
-    for k in momen_m.keys():
-        momen_m[k] = momen_m[k].to(device)
+    # Round 0: no global correction direction yet (g_G^0 = 0, FedPAC Alg 2)
+    if not g_global:
+        g_global = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
+    for k in g_global.keys():
+        g_global[k] = g_global[k].to(device)
 
-    # Initialize momen_v if empty
-    if not momen_v:
-        momen_v = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
-    for k in momen_v.keys():
-        momen_v[k] = momen_v[k].to(device)
+    # Preconditioner state this client will upload at the end of the round (Alg 2 line 12)
+    theta_out = {}
 
     optimizer = torch.optim.AdamW(
         filter(lambda p: p.requires_grad, net.parameters()),
@@ -597,15 +594,19 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
         amsgrad=False
     )
 
-    # Restore optimizer state from momen_v and step
+    # Warm-start optimizer state from the global preconditioner (Alg 2 line 3).
+    # For AdamW, Theta = {exp_avg, exp_avg_sq}; both moments are aligned.
+    # `step` is the global update counter (round * K) so the bias correction is
+    # consistent with the warm second moment. Not gated on p.grad -- stale grads
+    # from a previous round must not decide whether warm-starting happens.
     for group in optimizer.param_groups:
         for p in group['params']:
-            if p.grad is None:
-                continue
             param_name = get_param_name(net, p)
-            optimizer.state[p]['step'] = step.to(device)
-            optimizer.state[p]['exp_avg'] = torch.zeros_like(p.data).to(device)
-            optimizer.state[p]['exp_avg_sq'] = momen_v[param_name].clone().detach().to(device)
+            # clone: on CPU .to() returns the same tensor, which would alias all
+            # params' step counters onto one tensor that torch increments in-place
+            optimizer.state[p]['step'] = step.detach().clone().to(device)
+            optimizer.state[p]['exp_avg'] = get_theta_state(theta, 'exp_avg', param_name, p.data)
+            optimizer.state[p]['exp_avg_sq'] = get_theta_state(theta, 'exp_avg_sq', param_name, p.data)
 
     criterion = nn.CrossEntropyLoss().to(device)
 
@@ -637,7 +638,7 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
-                    p.data.add_(momen_m[n].mul(args.gamma * lr / (args.K)))
+                    p.data.add_(g_global[n].mul(args.gamma * lr / (args.K)))
 
                 epoch_loss_collector.append(loss.item())
 
@@ -645,14 +646,21 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
             epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
 
+    if step < args.K:
+        logger.warning('client %s ran only %d/%d local steps (dataloader exhausted); '
+                       'the server correction and step accounting assume exactly K' % (net_id, step, args.K))
+
+    # Upload optimizer state (Alg 2 line 12): both Adam moments feed the server-side Theta
     for group in optimizer.param_groups:
         for p in group['params']:
-            if p.grad is None:
-                continue
             param_name = get_param_name(net, p)
             state = optimizer.state.get(p, None)
-            if state is not None and 'exp_avg_sq' in state:
-                momen_v[param_name] = state['exp_avg_sq'].clone().detach().to('cpu')
+            if state is None:
+                continue
+            if 'exp_avg_sq' in state:
+                theta_out.setdefault('exp_avg_sq', {})[param_name] = state['exp_avg_sq'].clone().detach().to('cpu')
+            if 'exp_avg' in state:
+                theta_out.setdefault('exp_avg', {})[param_name] = state['exp_avg'].clone().detach().to('cpu')
 
     delta_w = {k: v.cpu() for k, v in net.state_dict().items()}
     for k, v in net.state_dict().items():
@@ -678,9 +686,9 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, momen_v
+    return train_acc, test_acc, delta_w, theta_out
 
-def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, momen_m, momen_v, device, step):
+def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
     
     logger.info('Training network %s with Sophia' % str(net_id))
 
@@ -701,25 +709,28 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     for name, param in net.named_parameters():
         if "classifier" in name or "head" in name:
             param.requires_grad = True
-            
-    # Initialize momen_m if empty
-    if not momen_m:
-        momen_m = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
-    for k in momen_m.keys():
-        momen_m[k] = momen_m[k].to(device)
-        
+
+    # Round 0: no global correction direction yet (g_G^0 = 0, FedPAC Alg 2)
+    if not g_global:
+        g_global = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
+    for k in g_global.keys():
+        g_global[k] = g_global[k].to(device)
+
+    # Preconditioner state this client will upload at the end of the round (Alg 2 line 12)
+    theta_out = {}
+
     optimizer = SophiaG(net.parameters(), lr=lr * (1 - args.gamma), betas=(0.9, 0.99), rho=0.01, weight_decay=1e-5)
-    
-    # Initialize optimizer state with local trackers
+
+    # Warm-start optimizer state from the global preconditioner (Alg 2 line 3).
+    # For Sophia, Theta = {hessian, exp_avg}; both are aligned. `step` is unused by
+    # SophiaG's update math (no bias correction) but seeded consistently anyway.
     for group in optimizer.param_groups:
         for p in group['params']:
-            if p.grad is None:
-                continue
             param_name = get_param_name(net, p)
-            if param_name in momen_v:
-                optimizer.state[p]['step'] = step.to(device)
-                optimizer.state[p]['exp_avg'] = torch.zeros_like(p.data).to(device)
-                optimizer.state[p]['hessian'] = momen_v[param_name].clone().detach().to(device)
+            # clone: on CPU .to() returns the same tensor, which would alias the step counter
+            optimizer.state[p]['step'] = step.detach().clone().to(device)
+            optimizer.state[p]['exp_avg'] = get_theta_state(theta, 'exp_avg', param_name, p.data)
+            optimizer.state[p]['hessian'] = get_theta_state(theta, 'hessian', param_name, p.data)
                 
     criterion = nn.CrossEntropyLoss().to(device)
     
@@ -746,29 +757,45 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
                 loss = criterion(output, target)
                 total_loss += loss.item() / args.K
                 loss.backward()
+                if step % max(1, min(10, args.K)) == 0:
+                    # Refresh Sophia's curvature estimate every k local steps (Sophia paper, Hebo et al. 2023).
+                    # Called BEFORE clipping so curvature reflects the true gradient scale; the
+                    # momentum/update path below uses clipped grads. The gate is capped at K so
+                    # short rounds still refresh at least once; without any refresh the hessian
+                    # stays at its warm-started value (zeros in round 0), the ratio clamps to 1
+                    # and the update degenerates to sign-SGD.
+                    optimizer.update_hessian()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=10)
-                optimizer.step()
+                # bs must match the batch size used for the hessian EMA above; the
+                # SophiaG default (bs=5120) would mis-scale the ratio denominator.
+                optimizer.step(bs=args.batch_size)
                 
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
-                    p.data.add_(momen_m[n].mul(args.gamma * lr / (args.K)))
+                    p.data.add_(g_global[n].mul(args.gamma * lr / (args.K)))
                     
                 epoch_loss_collector.append(loss.item())
                 
         if epoch_loss_collector:
             epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
-            
-    # Extract structural hessian state back to CPU tracking dictionary
+
+    if step < args.K:
+        logger.warning('client %s ran only %d/%d local steps (dataloader exhausted); '
+                       'the server correction and step accounting assume exactly K' % (net_id, step, args.K))
+
+    # Upload optimizer state (Alg 2 line 12): hessian and momentum feed the server-side Theta
     for group in optimizer.param_groups:
         for p in group['params']:
-            if p.grad is None:
-                continue
             param_name = get_param_name(net, p)
             state = optimizer.state.get(p, None)
-            if state is not None and 'hessian' in state:
-                momen_v[param_name] = state['hessian'].clone().detach().to('cpu')
+            if state is None:
+                continue
+            if 'hessian' in state:
+                theta_out.setdefault('hessian', {})[param_name] = state['hessian'].clone().detach().to('cpu')
+            if 'exp_avg' in state:
+                theta_out.setdefault('exp_avg', {})[param_name] = state['exp_avg'].clone().detach().to('cpu')
                 
     # Compute weight updates delta_w
     delta_w = {}
@@ -795,9 +822,9 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, momen_v
+    return train_acc, test_acc, delta_w, theta_out
 
-def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, ps_c, momen_m, device, step):
+def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
     
     logger.info('Training network %s with Muon' % str(net_id))
 
@@ -814,17 +841,14 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     net.load_state_dict(global_net.state_dict())
     net.to(device)
     
-    # Initialize ps_c if empty
-    if not ps_c:
-        ps_c = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
-    for k in ps_c.keys():
-        ps_c[k] = ps_c[k].to(device)
-    
-    # Initialize momen_m if empty
-    if not momen_m:
-        momen_m = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
-    for k in momen_m.keys():
-        momen_m[k] = momen_m[k].to(device)
+    # Round 0: no global correction direction yet (g_G^0 = 0, FedPAC Alg 2)
+    if not g_global:
+        g_global = {k: torch.zeros_like(v) for k, v in net.state_dict().items()}
+    for k in g_global.keys():
+        g_global[k] = g_global[k].to(device)
+
+    # Preconditioner state this client will upload at the end of the round (Alg 2 line 12)
+    theta_out = {}
     
     # Separate parameters for Muon and Adam
     hidden_weights = [p for p in net.parameters() if p.ndim >= 2]
@@ -839,13 +863,19 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     ]
     
     optimizer = SingleDeviceMuonWithAuxAdam(param_groups)
+    # Warm-start optimizer state from the global preconditioner (Alg 2 line 3).
+    # For Muon, Theta = {momentum_buffer} for hidden weights; the aux-Adam params
+    # (gains/biases) align their {exp_avg, exp_avg_sq} instead of restarting cold.
     for group in optimizer.param_groups:
         for p in group['params']:
-            if p.grad is None:
-                continue
             param_name = get_param_name(net, p)
-            if p.ndim >= 2 and param_name in momen_m:
-                optimizer.state[p]['momentum_buffer'] = momen_m[param_name].clone().detach().to(device)
+            # clone: on CPU .to() returns the same tensor, which would alias the step counter
+            optimizer.state[p]['step'] = step.detach().clone().to(device)
+            if p.ndim >= 2:
+                optimizer.state[p]['momentum_buffer'] = get_theta_state(theta, 'momentum_buffer', param_name, p.data)
+            else:
+                optimizer.state[p]['exp_avg'] = get_theta_state(theta, 'exp_avg', param_name, p.data)
+                optimizer.state[p]['exp_avg_sq'] = get_theta_state(theta, 'exp_avg_sq', param_name, p.data)
     
     criterion = nn.CrossEntropyLoss().to(device)
     
@@ -877,22 +907,32 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
-                    p.data.add_(ps_c[n].mul(args.gamma * lr / (args.K)))
+                    p.data.add_(g_global[n].mul(args.gamma * lr / (args.K)))
                 
                 epoch_loss_collector.append(loss.item())
         
         if epoch_loss_collector:
             epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
-    
+
+    if step < args.K:
+        logger.warning('client %s ran only %d/%d local steps (dataloader exhausted); '
+                       'the server correction and step accounting assume exactly K' % (net_id, step, args.K))
+
+    # Upload optimizer state (Alg 2 line 12): momentum buffers and aux-Adam moments
     for group in optimizer.param_groups:
         for p in group['params']:
-            if p.grad is None:
-                continue
             param_name = get_param_name(net, p)
             state = optimizer.state.get(p, None)
-            if p.ndim >= 2 and state is not None and 'momentum_buffer' in state:
-                momen_m[param_name] = state['momentum_buffer'].clone().detach().to('cpu')
+            if state is None:
+                continue
+            if p.ndim >= 2 and 'momentum_buffer' in state:
+                theta_out.setdefault('momentum_buffer', {})[param_name] = state['momentum_buffer'].clone().detach().to('cpu')
+            elif p.ndim < 2:
+                if 'exp_avg' in state:
+                    theta_out.setdefault('exp_avg', {})[param_name] = state['exp_avg'].clone().detach().to('cpu')
+                if 'exp_avg_sq' in state:
+                    theta_out.setdefault('exp_avg_sq', {})[param_name] = state['exp_avg_sq'].clone().detach().to('cpu')
     
     delta_w = {k: v.cpu() for k, v in net.state_dict().items()}
     for k, v in net.state_dict().items():
@@ -918,7 +958,7 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
     
-    return train_acc, test_acc, delta_w, momen_m
+    return train_acc, test_acc, delta_w, theta_out
 
 
 def get_param_name(net, param):
@@ -927,6 +967,16 @@ def get_param_name(net, param):
         if p is param:
             return name
     return None
+
+
+def get_theta_state(theta, state_name, param_name, ref):
+    """Fetch a warm-started preconditioner state tensor (Alg 2 line 3: Theta_i^{r,0} <- Theta^r).
+
+    Returns zeros matching `ref` when absent (round 0 / cold start)."""
+    entry = theta.get(state_name, {}).get(param_name, None)
+    if entry is None:
+        return torch.zeros_like(ref)
+    return entry.detach().clone().to(ref.device)
     
 
 def view_image(train_dataloader):
@@ -1072,10 +1122,10 @@ def local_train_net_scaffold(nets, selected, global_model, c_nets, c_global, arg
     nets_list = list(nets.values())
     return nets_list
 
-def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map, ps_c, v, alg, test_dl=None, device="cpu", train_dl_cache=None, step=None):
+def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map, g_global, theta, alg, test_dl=None, device="cpu", train_dl_cache=None, step=None):
     avg_acc = 0.0
 
-    m_list = []
+    theta_list = []
     d_list = []
     n_list = []
     global_model.to(device)
@@ -1103,12 +1153,12 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
         n_epoch = args.epochs
 
         if alg == 'fedmuon':
-            trainacc, testacc, d_i, m_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, ps_c, v, device, step)
+            trainacc, testacc, d_i, t_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedadamw':
-            trainacc, testacc, d_i, m_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, ps_c, v, device, step)
+            trainacc, testacc, d_i, t_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedsophia':
-            trainacc, testacc, d_i, m_i = train_net_sophia(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, ps_c, v, device, step)
-        m_list.append(m_i)
+            trainacc, testacc, d_i, t_i = train_net_sophia(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+        theta_list.append(t_i)
         d_list.append(d_i)
         n_i = len(train_dl_local.dataset)
         n_list.append(n_i)
@@ -1121,7 +1171,7 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
         logger.info("avg test acc %f" % avg_acc)
 
     nets_list = list(nets.values())
-    return nets_list, m_list, d_list, n_list
+    return nets_list, theta_list, d_list, n_list
 
 
 def local_train_net_fednova(nets, selected, global_model, args, net_dataidx_map, test_dl=None, device="cpu", train_dl_cache=None):
@@ -1511,8 +1561,8 @@ if __name__ == '__main__':
         for key in d_total_round:
             d_total_round[key] = 0
 
-        m = {} 
-        v = {}
+        g_global = {}   # FedPAC global correction direction g_G (Alg 2 lines 9/14): g_global[k] = Δ_avg / lr
+        theta = {}      # FedPAC global preconditioner state Θ (Alg 2 lines 3/12/16): theta[state_name][param_name]
 
         round_bar = tqdm(range(args.comm_round), desc="%s/%s" % (args.dataset, args.partition), position=0, mininterval=1)
         for round in round_bar:
@@ -1532,27 +1582,26 @@ if __name__ == '__main__':
                     nets[idx].load_state_dict(global_para)
 
             # 1. Run local training
-            _, m_list, d_list, n_list = local_train_net_precond(
+            _, theta_list, d_list, n_list = local_train_net_precond(
                 nets, selected, global_model, args, net_dataidx_map, 
-                ps_c=m, v=v, alg=args.alg, test_dl=test_dl_global, device=device, 
+                g_global=g_global, theta=theta, alg=args.alg, test_dl=test_dl_global, device=device, 
                 train_dl_cache=client_train_loaders, step = step
             )
             
             # Number of active clients in this round
             n_selected = len(selected)
             
-            # 2. Aggregate client momentum vectors (momen_v)
-            momen_v = {}
-            if len(m_list) > 0:
-                for k, val in m_list[0].items():
-                    momen_v[k] = val / n_selected
-
-                for ci in m_list[1:]:
-                    for k, val in ci.items():
-                        momen_v[k] += val / n_selected
-            
-            # Update the global tracking dictionary v with the aggregated momentum
-            v.update(momen_v)
+            # 2. Aggregate client preconditioner states into Θ (Alg 2 line 16)
+            new_theta = {}
+            for client_theta in theta_list:
+                for state_name, params in client_theta.items():
+                    tgt = new_theta.setdefault(state_name, {})
+                    for k, val in params.items():
+                        if k in tgt:
+                            tgt[k] += val / n_selected
+                        else:
+                            tgt[k] = val / n_selected
+            theta.update(new_theta)
 
             # 3. Aggregate model updates / weights from d_list_selected
             sum_weights = {}
@@ -1564,13 +1613,10 @@ if __name__ == '__main__':
                     for k, val in weight.items():
                         sum_weights[k] += val / n_selected
 
-            # 4. Update the global optimizer state tracker (m) using sum_weights
+            # 4. Update the global correction direction g_G (Alg 2 line 14)
             for k, val in sum_weights.items():
-                if k not in m.keys():
-                    m[k] = sum_weights[k] / args.lr
-                else:
-                    m[k] = sum_weights[k] / args.lr
-                    # m[k] = args.alpha * m[k] + (1 - args.alpha) * sum_weights[k] / args.lr # alternative momentum tracking
+                g_global[k] = sum_weights[k] / args.lr
+                # g_global[k] = args.alpha * g_global[k] + (1 - args.alpha) * sum_weights[k] / args.lr # alternative momentum tracking
 
             # 5. Apply aggregated updates to the global model parameters
             global_model.to('cpu')
@@ -1591,6 +1637,11 @@ if __name__ == '__main__':
             logger.info('>> Global Model Train accuracy: %f' % train_acc)
             logger.info('>> Global Model Test accuracy: %f' % test_acc)
             round_bar.set_postfix(test_acc="%.4f" % test_acc)
+
+            # 7. Advance the global update counter (now round * K). Clients seed their
+            # optimizer `step` with this, keeping the bias correction consistent with
+            # the warm preconditioner state carried across rounds.
+            step = step + args.K
 
     elif args.alg == 'fednova':
         logger.info("Initializing nets")

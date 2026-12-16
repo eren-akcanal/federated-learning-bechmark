@@ -25,3 +25,7 @@ env/
 Thumbs.db
 data/
 slurm*
+logs*
+fig*
+**/mnist_scripts
+visualize_*
