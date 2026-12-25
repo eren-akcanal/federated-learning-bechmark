@@ -31,3 +31,4 @@ logs*
 fig*
 **/mnist_scripts
 visualize_*
+plots/
