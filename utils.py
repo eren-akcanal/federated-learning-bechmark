@@ -765,6 +765,11 @@ def load_model(model, model_index, device="cpu"):
     model.to(device)
     return model
 
+def _cifar_reflect_pad(tensor):
+    """CIFAR transform kept at module scope for spawn-based DataLoader workers."""
+    return F.pad(tensor.unsqueeze(0), (4, 4, 4, 4), mode='reflect').squeeze(0)
+
+
 class AddGaussianNoise(object):
     def __init__(self, mean=0., std=1., net_id=None, total=0):
         self.std = std
@@ -792,7 +797,11 @@ class AddGaussianNoise(object):
     def __repr__(self):
         return self.__class__.__name__ + '(mean={0}, std={1})'.format(self.mean, self.std)
 
-def get_dataloader(dataset, datadir, train_bs, test_bs, dataidxs=None, noise_level=0, net_id=None, total=0):
+def get_dataloader(dataset, datadir, train_bs, test_bs, dataidxs=None, noise_level=0,
+                   net_id=None, total=0, num_workers=4, pin_memory=True,
+                   persistent_workers=None):
+    if persistent_workers is None:
+        persistent_workers = num_workers > 0
     if dataset in ('mnist', 'femnist', 'fmnist', 'cifar10', 'svhn', 'generated', 'covtype', 'a9a', 'rcv1', 'SUSY', 'cifar100', 'tinyimagenet'):
         a = False
         if dataset == 'mnist':
@@ -839,9 +848,7 @@ def get_dataloader(dataset, datadir, train_bs, test_bs, dataidxs=None, noise_lev
 
             transform_train = transforms.Compose([
                 transforms.ToTensor(),
-                transforms.Lambda(lambda x: F.pad(
-                    Variable(x.unsqueeze(0), requires_grad=False),
-                    (4, 4, 4, 4), mode='reflect').data.squeeze()),
+                transforms.Lambda(_cifar_reflect_pad),
                 transforms.ToPILImage(),
                 transforms.RandomCrop(32),
                 transforms.RandomHorizontalFlip(),
@@ -912,9 +919,11 @@ def get_dataloader(dataset, datadir, train_bs, test_bs, dataidxs=None, noise_lev
         # pin_memory=True: DMA-pinned staging buffer for faster PCIe transfers
         # persistent_workers=True: keeps worker processes alive between iterations
         train_dl = data.DataLoader(dataset=train_ds, batch_size=train_bs, shuffle=True, drop_last=False,
-                                   num_workers=4, pin_memory=True, persistent_workers=True)
+                                   num_workers=num_workers, pin_memory=pin_memory,
+                                   persistent_workers=persistent_workers)
         test_dl = data.DataLoader(dataset=test_ds, batch_size=test_bs, shuffle=False, drop_last=False,
-                                  num_workers=4, pin_memory=True, persistent_workers=True)
+                                  num_workers=num_workers, pin_memory=pin_memory,
+                                  persistent_workers=persistent_workers)
 
     return train_dl, test_dl, train_ds, test_ds
 

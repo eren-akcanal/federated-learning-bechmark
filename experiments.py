@@ -15,6 +15,8 @@ from tqdm import tqdm
 from math import *
 import random
 import json
+import time
+import atexit
 
 from optimizer.muon import SingleDeviceMuonWithAuxAdam
 from optimizer.sophia import SophiaG
@@ -65,6 +67,16 @@ def get_args():
     parser.add_argument('--K', default=1000, type=int, help='#workers')
     parser.add_argument('--alpha', default=0.5, type=float, help=' for mom_step')
     parser.add_argument('--gamma', default=0.2, type=float, help=' for mom_step')
+    parser.add_argument('--client-backend', choices=('sequential','process'), default='sequential',
+                        help='independent multiprocess training for fedmuon/fedadamw/fedsophia')
+    parser.add_argument('--clients-per-gpu', type=int, default=1,
+                        help='concurrent persistent workers per GPU in process mode')
+    parser.add_argument('--client-devices', type=str, default='auto',
+                        help='comma-separated logical CUDA IDs, "all", or "auto" to use --device')
+    parser.add_argument('--client-dataloader-workers', type=int, default=0,
+                        help='DataLoader workers per client process (default: 0 to avoid nested pools)')
+    parser.add_argument('--client-cpu-threads', type=int, default=1,
+                        help='CPU threads per client process (avoids BLAS oversubscription)')
     args = parser.parse_args()
     return args
 
@@ -620,7 +632,8 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
 
     # Training loop
     for epoch in range(epochs):
-        epoch_loss_collector = []
+        epoch_loss_sum = 0.0
+        epoch_loss_count = 0
         for tmp in train_dataloader:
             for batch_idx, (data, target) in enumerate(tmp):
                 if step >= args.K:
@@ -630,7 +643,8 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
                 optimizer.zero_grad()
                 output = net(data)
                 loss = criterion(output, target)
-                total_loss += loss.item() / args.K
+                # Accumulate on GPU; reading scalars here would serialize each client's stream.
+                total_loss += loss.detach() / args.K
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=10)
                 optimizer.step()
@@ -639,10 +653,12 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
                         continue
                     p.data.add_(momen_m[n].mul(args.gamma * lr / (args.K)))
 
-                epoch_loss_collector.append(loss.item())
+                epoch_loss_sum += loss.detach()
+                epoch_loss_count += 1
 
-        if epoch_loss_collector:
-            epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
+        if epoch_loss_count:
+            # One synchronization per client/epoch instead of two per batch.
+            epoch_loss = (epoch_loss_sum / epoch_loss_count).item()
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
 
     for group in optimizer.param_groups:
@@ -734,7 +750,8 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     
     # Training loop
     for epoch in range(epochs):
-        epoch_loss_collector = []
+        epoch_loss_sum = 0.0
+        epoch_loss_count = 0
         for tmp in train_dataloader:
             for batch_idx, (data, target) in enumerate(tmp):
                 if step >= args.K:
@@ -744,7 +761,8 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
                 optimizer.zero_grad()
                 output = net(data)
                 loss = criterion(output, target)
-                total_loss += loss.item() / args.K
+                # Accumulate on GPU; reading scalars here would serialize each client's stream.
+                total_loss += loss.detach() / args.K
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=10)
                 optimizer.step()
@@ -754,10 +772,12 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
                         continue
                     p.data.add_(momen_m[n].mul(args.gamma * lr / (args.K)))
                     
-                epoch_loss_collector.append(loss.item())
+                epoch_loss_sum += loss.detach()
+                epoch_loss_count += 1
                 
-        if epoch_loss_collector:
-            epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
+        if epoch_loss_count:
+            # One synchronization per client/epoch instead of two per batch.
+            epoch_loss = (epoch_loss_sum / epoch_loss_count).item()
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
             
     # Extract structural hessian state back to CPU tracking dictionary
@@ -860,7 +880,8 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     
     # Training loop
     for epoch in range(epochs):
-        epoch_loss_collector = []
+        epoch_loss_sum = 0.0
+        epoch_loss_count = 0
         for tmp in train_dataloader:
             for batch_idx, (data, target) in enumerate(tmp):
                 if step >= args.K:
@@ -870,7 +891,8 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
                 optimizer.zero_grad()
                 output = net(data)
                 loss = criterion(output, target)
-                total_loss += loss.item() / args.K
+                # Accumulate on GPU; reading scalars here would serialize each client's stream.
+                total_loss += loss.detach() / args.K
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=1)
                 optimizer.step()
@@ -879,10 +901,12 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
                         continue
                     p.data.add_(ps_c[n].mul(args.gamma * lr / (args.K)))
                 
-                epoch_loss_collector.append(loss.item())
+                epoch_loss_sum += loss.detach()
+                epoch_loss_count += 1
         
-        if epoch_loss_collector:
-            epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
+        if epoch_loss_count:
+            # One synchronization per client/epoch instead of two per batch.
+            epoch_loss = (epoch_loss_sum / epoch_loss_count).item()
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
     
     for group in optimizer.param_groups:
@@ -1124,6 +1148,26 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
     return nets_list, m_list, d_list, n_list
 
 
+def local_train_net_precond_process(client_pool, nets, selected, global_model, args,
+                                    net_dataidx_map, ps_c, v, alg, step, round_id):
+    """Run one synchronous round, then restore selection order for aggregation."""
+    started = time.perf_counter()
+    m_list, d_list, n_list, stats = client_pool.run_round(
+        round_id, selected, global_model, ps_c, v, alg, net_dataidx_map, step
+    )
+    elapsed = time.perf_counter() - started
+    client_times = [stat['elapsed'] for stat in stats.values()]
+    peak_memory = max(stat['peak_memory_reserved'] for stat in stats.values())
+    logger.info(
+        'Process round %d: wall %.3fs, %.2f clients/s, sum client %.3fs, '
+        'mean client %.3fs, max client %.3fs, peak reserved %.1f MiB',
+        round_id, elapsed, len(selected) / elapsed, sum(client_times),
+        sum(client_times) / len(client_times), max(client_times),
+        peak_memory / (1024 ** 2)
+    )
+    return list(nets.values()), m_list, d_list, n_list
+
+
 def local_train_net_fednova(nets, selected, global_model, args, net_dataidx_map, test_dl=None, device="cpu", train_dl_cache=None):
     avg_acc = 0.0
 
@@ -1227,6 +1271,9 @@ if __name__ == '__main__':
     # torch.set_printoptions(profile="full")
     step = torch.tensor([0], dtype=torch.float32, device='cpu')
     args = get_args()
+    if args.client_backend == 'process' and args.alg not in {'fedmuon', 'fedadamw', 'fedsophia'}:
+        raise ValueError('--client-backend process is supported only by fedmuon, fedadamw and fedsophia')
+    client_pool = None
     mkdirs(args.logdir)
     mkdirs(args.modeldir)
     experiment_path = f"{args.model}/{args.dataset}/{args.partition}"
@@ -1287,18 +1334,22 @@ if __name__ == '__main__':
 
     # Pre-build one DataLoader per client — created once, reused every communication round
     # This eliminates n_parties * comm_round DataLoader instantiations (500+ for this run)
-    client_train_loaders = {}
-    for net_id in range(args.n_parties):
-        dataidxs = net_dataidx_map[net_id]
-        noise_level = args.noise
-        if net_id == args.n_parties - 1:
-            noise_level = 0
-        if args.noise_type == 'space':
-            dl, _, _, _ = get_dataloader(args.dataset, args.datadir, args.batch_size, 32, dataidxs, noise_level, net_id, args.n_parties-1)
-        else:
-            noise_level = args.noise / (args.n_parties - 1) * net_id
-            dl, _, _, _ = get_dataloader(args.dataset, args.datadir, args.batch_size, 32, dataidxs, noise_level)
-        client_train_loaders[net_id] = dl
+    # In process mode, workers construct/cache only the clients assigned to them.
+    # The parent therefore avoids n_parties persistent four-worker DataLoaders.
+    client_train_loaders = None
+    if args.client_backend == 'sequential':
+        client_train_loaders = {}
+        for net_id in range(args.n_parties):
+            dataidxs = net_dataidx_map[net_id]
+            noise_level = args.noise
+            if net_id == args.n_parties - 1:
+                noise_level = 0
+            if args.noise_type == 'space':
+                dl, _, _, _ = get_dataloader(args.dataset, args.datadir, args.batch_size, 32, dataidxs, noise_level, net_id, args.n_parties-1)
+            else:
+                noise_level = args.noise / (args.n_parties - 1) * net_id
+                dl, _, _, _ = get_dataloader(args.dataset, args.datadir, args.batch_size, 32, dataidxs, noise_level)
+            client_train_loaders[net_id] = dl
 
     train_all_in_list = []
     test_all_in_list = []
@@ -1511,8 +1562,19 @@ if __name__ == '__main__':
         for key in d_total_round:
             d_total_round[key] = 0
 
-        m = {} 
+        m = {}
         v = {}
+
+        if args.client_backend == 'process':
+            from client_pool import GPUClientPool
+            client_pool = GPUClientPool(
+                args, os.path.join(args.logdir, experiment_path, log_path)
+            )
+            atexit.register(client_pool.shutdown)
+            logger.info(
+                'Client process pool: %s, %d workers per GPU, %d DataLoader workers per client',
+                client_pool.devices, args.clients_per_gpu, args.client_dataloader_workers
+            )
 
         round_bar = tqdm(range(args.comm_round), desc="%s/%s" % (args.dataset, args.partition), position=0, mininterval=1)
         for round in round_bar:
@@ -1531,13 +1593,25 @@ if __name__ == '__main__':
                 for idx in selected:
                     nets[idx].load_state_dict(global_para)
 
-            # 1. Run local training
-            _, m_list, d_list, n_list = local_train_net_precond(
-                nets, selected, global_model, args, net_dataidx_map, 
-                ps_c=m, v=v, alg=args.alg, test_dl=test_dl_global, device=device, 
-                train_dl_cache=client_train_loaders, step = step
+            # 1. Run local training. The round ends only after every client returns.
+            local_train_started = time.perf_counter()
+            if client_pool is None:
+                _, m_list, d_list, n_list = local_train_net_precond(
+                    nets, selected, global_model, args, net_dataidx_map,
+                    ps_c=m, v=v, alg=args.alg, test_dl=test_dl_global, device=device,
+                    train_dl_cache=client_train_loaders, step=step
+                )
+            else:
+                _, m_list, d_list, n_list = local_train_net_precond_process(
+                    client_pool, nets, selected, global_model, args, net_dataidx_map,
+                    ps_c=m, v=v, alg=args.alg, step=step, round_id=round
+                )
+            local_train_elapsed = time.perf_counter() - local_train_started
+            logger.info(
+                'Local training round %d: wall %.6fs, selected clients %d',
+                round, local_train_elapsed, len(selected)
             )
-            
+
             # Number of active clients in this round
             n_selected = len(selected)
             
@@ -1754,7 +1828,9 @@ if __name__ == '__main__':
         n_epoch = args.epochs
         nets[0].to(device)
         trainacc, testacc = train_net(0, nets[0], train_dl_global, test_dl_global, n_epoch, args.lr, args.optimizer, device=device)
-
         logger.info("All in test acc: %f" % testacc)
+
+    if client_pool is not None:
+        client_pool.shutdown()
 
    

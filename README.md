@@ -91,7 +91,63 @@ python experiments.py --model=simple-cnn \
 | `sample` | Ratio of parties that participate in each communication round, default = `1`. |
 | `init_seed` | The initial seed, default = `0`. |
 
+### Parallel clients within an experiment
+FedMuon, FedAdamW, and FedSophia can train selected clients concurrently using
+persistent `torch.multiprocessing` spawn workers. This is parallelism **within a
+single experiment**, not multiple federated experiments:
 
+```bash
+python experiments.py --model=simple-cnn --dataset=cifar10 --alg=fedmuon \
+    --n_parties=10 --epochs=5 --batch-size=64 --K=1000 --comm_round=50 \
+    --partition=homo --sample=1 --device=cuda:0 \
+    --client-backend=process --clients-per-gpu=4
+```
+
+The legacy `--client-backend=sequential` path remains the default. Available
+options are:
+
+| Parameter | Description |
+| --- | --- |
+| `client-backend` | `sequential` (default) or `process`. Process mode supports only `fedmuon`, `fedadamw`, and `fedsophia`. |
+| `clients-per-gpu` | Concurrent persistent client processes per GPU, default = `1`. Benchmark `1, 2, 4, 8`; VRAM capacity alone does not imply better throughput. |
+| `client-devices` | Comma-separated logical CUDA IDs (for example `0,1`), `all`, or `auto` (default, use `--device`). |
+| `client-dataloader-workers` | DataLoader subprocesses per client, default = `0`. Keep this small to avoid nested process oversubscription. |
+| `client-cpu-threads` | CPU threads per client, default = `1` to avoid BLAS oversubscription. |
+
+Each worker constructs and caches only the disjoint client datasets assigned to
+it. Existing index partitions and per-client noise levels are passed unchanged.
+Jobs receive private CPU model/optimizer snapshots and return CPU updates;
+client results are restored to selection order before the existing aggregation.
+Client processes use stable `(init_seed, round, client_id)` seeds, independent of
+scheduling order. DataLoader shuffling inherently differs from sequential mode,
+and CUDA results are not guaranteed to be bitwise identical across backends.
+
+Workers are statically distributed across selected GPUs. A new client is
+scheduled whenever a slot becomes free, while the round still waits for all
+selected clients before aggregation. Per-round training wall time, clients per
+second, and peak reserved memory are logged. Worker logs are named like the
+main log, with `.worker-<pid>.log` appended to its base name. Logged memory is a
+per-worker peak, not the sum of simultaneous workers or parent evaluation memory.
+Workers stop at normal experiment exit and are also registered for interpreter
+cleanup.
+
+For example, benchmark homogeneous and unequal CIFAR-10 partitions (the former
+downloads CIFAR-10 if necessary):
+
+```bash
+python benchmark_clients.py --concurrency 1 2 4 8 --sequential-baseline \
+    --partition=homo --n-parties=10 --rounds=4 --warmup-rounds=1
+python benchmark_clients.py --concurrency 1 2 4 8 --sequential-baseline \
+    --partition=iid-diff-quantity --n-parties=10 --rounds=4 --warmup-rounds=1
+
+# Use all visible GPUs; pass algorithm/hyperparameter overrides as needed.
+python benchmark_clients.py --client-devices=all --alg=fedsophia \
+    --extra-arg="--lr=0.01 --gamma=0.2"
+```
+
+Results and per-round measurements are written to
+`/tmp/opencode/client-benchmark/{rounds,summary.csv}` by default. The reported
+steady-state measurements exclude global train/test evaluation.
 
 ## Data Partition Map
 You can call function `get_partition_dict()` in `experiments.py` to access `net_dataidx_map`. `net_dataidx_map` is a dictionary. Its keys are party ID, and the value of each key is a list containing index of data assigned to this party. For our experiments, we usually set `init_seed=0`. When we repeat experiments of some setting, we change `init_seed` to 1 or 2. The default value of `noise` is 0 unless stated. We list the way to get our data partition as follow.
