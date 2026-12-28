@@ -616,6 +616,9 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
     else:
         train_dataloader = [train_dataloader]
 
+    steps_available = epochs * sum(len(tmp) for tmp in train_dataloader)
+    K_actual = min(args.K, steps_available)
+
     step = 0
     total_loss = 0
 
@@ -624,21 +627,21 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
         epoch_loss_collector = []
         for tmp in train_dataloader:
             for batch_idx, (data, target) in enumerate(tmp):
-                if step >= args.K:
+                if step >= K_actual:
                     break
                 step += 1
                 data, target = data.to(device), target.to(device).long()
                 optimizer.zero_grad()
                 output = net(data)
                 loss = criterion(output, target)
-                total_loss += loss.item() / args.K
+                total_loss += loss.item() / K_actual
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=10)
                 optimizer.step()
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
-                    p.data.add_(g_global[n].mul(args.gamma * lr / (args.K)))
+                    p.data.add_(g_global[n].mul(args.gamma * lr / K_actual))
 
                 epoch_loss_collector.append(loss.item())
 
@@ -646,9 +649,6 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
             epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
 
-    if step < args.K:
-        logger.warning('client %s ran only %d/%d local steps (dataloader exhausted); '
-                       'the server correction and step accounting assume exactly K' % (net_id, step, args.K))
 
     # Upload optimizer state (Alg 2 line 12): both Adam moments feed the server-side Theta
     for group in optimizer.param_groups:
@@ -686,7 +686,7 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, theta_out
+    return train_acc, test_acc, delta_w, theta_out, K_actual
 
 def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
     
@@ -739,6 +739,8 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
         pass
     else:
         train_dataloader = [train_dataloader]
+    steps_available = epochs * sum(len(tmp) for tmp in train_dataloader)
+    K_actual = min(args.K, steps_available)
         
     step = 0
     total_loss = 0
@@ -748,22 +750,17 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
         epoch_loss_collector = []
         for tmp in train_dataloader:
             for batch_idx, (data, target) in enumerate(tmp):
-                if step >= args.K:
+                if step >= K_actual:
                     break
                 step += 1
                 data, target = data.to(device), target.to(device).long()
                 optimizer.zero_grad()
                 output = net(data)
                 loss = criterion(output, target)
-                total_loss += loss.item() / args.K
+                total_loss += loss.item() / K_actual
                 loss.backward()
-                if step % max(1, min(10, args.K)) == 0:
-                    # Refresh Sophia's curvature estimate every k local steps (Sophia paper, Hebo et al. 2023).
-                    # Called BEFORE clipping so curvature reflects the true gradient scale; the
-                    # momentum/update path below uses clipped grads. The gate is capped at K so
-                    # short rounds still refresh at least once; without any refresh the hessian
-                    # stays at its warm-started value (zeros in round 0), the ratio clamps to 1
-                    # and the update degenerates to sign-SGD.
+                if step % max(1, min(10, K_actual)) == 0:
+
                     optimizer.update_hessian()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=10)
                 # bs must match the batch size used for the hessian EMA above; the
@@ -773,17 +770,13 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
-                    p.data.add_(g_global[n].mul(args.gamma * lr / (args.K)))
-                    
+                    p.data.add_(g_global[n].mul(args.gamma * lr / K_actual))
                 epoch_loss_collector.append(loss.item())
                 
         if epoch_loss_collector:
             epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
 
-    if step < args.K:
-        logger.warning('client %s ran only %d/%d local steps (dataloader exhausted); '
-                       'the server correction and step accounting assume exactly K' % (net_id, step, args.K))
 
     # Upload optimizer state (Alg 2 line 12): hessian and momentum feed the server-side Theta
     for group in optimizer.param_groups:
@@ -822,7 +815,7 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, theta_out
+    return train_acc, test_acc, delta_w, theta_out, K_actual
 
 def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
     
@@ -884,6 +877,8 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
         pass
     else:
         train_dataloader = [train_dataloader]
+    steps_available = epochs * sum(len(tmp) for tmp in train_dataloader)
+    K_actual = min(args.K, steps_available)
     
     step = 0
     total_loss = 0
@@ -893,21 +888,21 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
         epoch_loss_collector = []
         for tmp in train_dataloader:
             for batch_idx, (data, target) in enumerate(tmp):
-                if step >= args.K:
+                if step >= K_actual:
                     break
                 step += 1
                 data, target = data.to(device), target.to(device).long()
                 optimizer.zero_grad()
                 output = net(data)
                 loss = criterion(output, target)
-                total_loss += loss.item() / args.K
+                total_loss += loss.item() / K_actual
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=1)
                 optimizer.step()
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
-                    p.data.add_(g_global[n].mul(args.gamma * lr / (args.K)))
+                    p.data.add_(g_global[n].mul(args.gamma * lr / K_actual))
                 
                 epoch_loss_collector.append(loss.item())
         
@@ -915,9 +910,6 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
             epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
             logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
 
-    if step < args.K:
-        logger.warning('client %s ran only %d/%d local steps (dataloader exhausted); '
-                       'the server correction and step accounting assume exactly K' % (net_id, step, args.K))
 
     # Upload optimizer state (Alg 2 line 12): momentum buffers and aux-Adam moments
     for group in optimizer.param_groups:
@@ -957,8 +949,8 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     logger.info('>> Training accuracy: {}'.format(train_acc))
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
-    
-    return train_acc, test_acc, delta_w, theta_out
+
+    return train_acc, test_acc, delta_w, theta_out, K_actual
 
 
 def get_param_name(net, param):
@@ -1128,6 +1120,7 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
     theta_list = []
     d_list = []
     n_list = []
+    k_list = []
     global_model.to(device)
     client_bar = tqdm(nets.items(), total=len(nets), desc="clients", position=1, leave=False, mininterval=1)
     for net_id, net in client_bar:
@@ -1153,15 +1146,16 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
         n_epoch = args.epochs
 
         if alg == 'fedmuon':
-            trainacc, testacc, d_i, t_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+            trainacc, testacc, d_i, t_i, k_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedadamw':
-            trainacc, testacc, d_i, t_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+            trainacc, testacc, d_i, t_i, k_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedsophia':
-            trainacc, testacc, d_i, t_i = train_net_sophia(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+            trainacc, testacc, d_i, t_i, k_i = train_net_sophia(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         theta_list.append(t_i)
         d_list.append(d_i)
         n_i = len(train_dl_local.dataset)
         n_list.append(n_i)
+        k_list.append(k_i)
         logger.info("net %d final test acc %f" % (net_id, testacc))
         avg_acc += testacc
 
@@ -1171,7 +1165,7 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
         logger.info("avg test acc %f" % avg_acc)
 
     nets_list = list(nets.values())
-    return nets_list, theta_list, d_list, n_list
+    return nets_list, theta_list, d_list, n_list, k_list
 
 
 def local_train_net_fednova(nets, selected, global_model, args, net_dataidx_map, test_dl=None, device="cpu", train_dl_cache=None):
@@ -1582,7 +1576,7 @@ if __name__ == '__main__':
                     nets[idx].load_state_dict(global_para)
 
             # 1. Run local training
-            _, theta_list, d_list, n_list = local_train_net_precond(
+            _, theta_list, d_list, n_list, k_list = local_train_net_precond(
                 nets, selected, global_model, args, net_dataidx_map, 
                 g_global=g_global, theta=theta, alg=args.alg, test_dl=test_dl_global, device=device, 
                 train_dl_cache=client_train_loaders, step = step
@@ -1638,10 +1632,14 @@ if __name__ == '__main__':
             logger.info('>> Global Model Test accuracy: %f' % test_acc)
             round_bar.set_postfix(test_acc="%.4f" % test_acc)
 
-            # 7. Advance the global update counter (now round * K). Clients seed their
-            # optimizer `step` with this, keeping the bias correction consistent with
-            # the warm preconditioner state carried across rounds.
-            step = step + args.K
+            # 7. Advance the global update counter by the steps clients actually ran
+            # this round (min(K, batches available in E epochs) each), not by K itself:
+            # short local datasets exhaust their dataloader before K steps, and the
+            # warm-started bias correction must match the number of updates actually
+            # baked into the averaged Theta.
+            n_ran = len(k_list)
+            avg_k = sum(k_list) / n_ran if n_ran else 0
+            step = step + avg_k
 
     elif args.alg == 'fednova':
         logger.info("Initializing nets")
