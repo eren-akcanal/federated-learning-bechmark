@@ -25,3 +25,5 @@ env/
 Thumbs.db
 data/
 slurm*
+theory/pdfs
+theory/texts
