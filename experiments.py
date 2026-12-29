@@ -18,6 +18,7 @@ import json
 
 from optimizer.muon import SingleDeviceMuonWithAuxAdam
 from optimizer.sophia import SophiaG
+from precond_drift import PrecondDriftTracker
 
 
 import datetime
@@ -65,6 +66,12 @@ def get_args():
     parser.add_argument('--K', default=1000, type=int, help='#workers')
     parser.add_argument('--alpha', default=0.5, type=float, help=' for mom_step')
     parser.add_argument('--gamma', default=0.2, type=float, help=' for mom_step')
+    parser.add_argument('--track_precond_drift', default=0, type=int,
+                        help='log the preconditioner drift Delta_D (FedPAC Def. 1) after each '
+                             'communication round for fedmuon/fedadamw/fedsophia (0 = off)')
+    parser.add_argument('--precond_drift_every', default=1, type=int,
+                        help='observe the preconditioner drift every N local steps '
+                             '(1 = every step, per Definition 1; >1 amortizes Muon SVDs)')
     args = parser.parse_args()
     return args
 
@@ -608,6 +615,12 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
             optimizer.state[p]['exp_avg'] = get_theta_state(theta, 'exp_avg', param_name, p.data)
             optimizer.state[p]['exp_avg_sq'] = get_theta_state(theta, 'exp_avg_sq', param_name, p.data)
 
+    # Preconditioner-drift tracking (FedPAC Def. 1): reference = round-start Theta^r.
+    drift_tracker = None
+    if getattr(args, 'track_precond_drift', 0):
+        drift_tracker = PrecondDriftTracker(args.alg, net, optimizer,
+                                            every=getattr(args, 'precond_drift_every', 1))
+
     criterion = nn.CrossEntropyLoss().to(device)
 
     # Handle dataloader
@@ -638,6 +651,8 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=10)
                 optimizer.step()
+                if drift_tracker is not None:
+                    drift_tracker.observe(step)
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
@@ -686,7 +701,9 @@ def train_net_adamw(net_id, net, global_net, train_dataloader, test_dataloader, 
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, theta_out, K_actual
+    drift_sum = drift_tracker.drift_sum if drift_tracker is not None else 0.0
+    drift_count = drift_tracker.drift_count if drift_tracker is not None else 0
+    return train_acc, test_acc, delta_w, theta_out, K_actual, drift_sum, drift_count
 
 def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
     
@@ -731,7 +748,13 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
             optimizer.state[p]['step'] = step.detach().clone().to(device)
             optimizer.state[p]['exp_avg'] = get_theta_state(theta, 'exp_avg', param_name, p.data)
             optimizer.state[p]['hessian'] = get_theta_state(theta, 'hessian', param_name, p.data)
-                
+
+    # Preconditioner-drift tracking (FedPAC Def. 1): reference = round-start Theta^r.
+    drift_tracker = None
+    if getattr(args, 'track_precond_drift', 0):
+        drift_tracker = PrecondDriftTracker(args.alg, net, optimizer,
+                                            every=getattr(args, 'precond_drift_every', 1))
+
     criterion = nn.CrossEntropyLoss().to(device)
     
     # Handle dataloader
@@ -766,7 +789,9 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
                 # bs must match the batch size used for the hessian EMA above; the
                 # SophiaG default (bs=5120) would mis-scale the ratio denominator.
                 optimizer.step(bs=args.batch_size)
-                
+                if drift_tracker is not None:
+                    drift_tracker.observe(step)
+
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
@@ -815,7 +840,9 @@ def train_net_sophia(net_id, net, global_net, train_dataloader, test_dataloader,
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, theta_out, K_actual
+    drift_sum = drift_tracker.drift_sum if drift_tracker is not None else 0.0
+    drift_count = drift_tracker.drift_count if drift_tracker is not None else 0
+    return train_acc, test_acc, delta_w, theta_out, K_actual, drift_sum, drift_count
 
 def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, g_global, theta, device, step):
     
@@ -869,7 +896,15 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
             else:
                 optimizer.state[p]['exp_avg'] = get_theta_state(theta, 'exp_avg', param_name, p.data)
                 optimizer.state[p]['exp_avg_sq'] = get_theta_state(theta, 'exp_avg_sq', param_name, p.data)
-    
+
+    # Preconditioner-drift tracking (FedPAC Def. 1): reference = round-start Theta^r.
+    # Only Muon blocks (ndim >= 2, momentum_buffer) are tracked; the aux-Adam
+    # moments of gains/biases are not part of Muon's preconditioner.
+    drift_tracker = None
+    if getattr(args, 'track_precond_drift', 0):
+        drift_tracker = PrecondDriftTracker(args.alg, net, optimizer,
+                                            every=getattr(args, 'precond_drift_every', 1))
+
     criterion = nn.CrossEntropyLoss().to(device)
     
     # Handle dataloader
@@ -899,6 +934,8 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=1)
                 optimizer.step()
+                if drift_tracker is not None:
+                    drift_tracker.observe(step)
                 for n, p in net.named_parameters():
                     if not p.requires_grad:
                         continue
@@ -950,7 +987,9 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     logger.info('>> Test accuracy: {}'.format(test_acc))
     logger.info(' ** Training complete **')
 
-    return train_acc, test_acc, delta_w, theta_out, K_actual
+    drift_sum = drift_tracker.drift_sum if drift_tracker is not None else 0.0
+    drift_count = drift_tracker.drift_count if drift_tracker is not None else 0
+    return train_acc, test_acc, delta_w, theta_out, K_actual, drift_sum, drift_count
 
 
 def get_param_name(net, param):
@@ -1121,6 +1160,8 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
     d_list = []
     n_list = []
     k_list = []
+    drift_sums = []
+    drift_counts = []
     global_model.to(device)
     client_bar = tqdm(nets.items(), total=len(nets), desc="clients", position=1, leave=False, mininterval=1)
     for net_id, net in client_bar:
@@ -1146,16 +1187,18 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
         n_epoch = args.epochs
 
         if alg == 'fedmuon':
-            trainacc, testacc, d_i, t_i, k_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+            trainacc, testacc, d_i, t_i, k_i, ds_i, dc_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedadamw':
-            trainacc, testacc, d_i, t_i, k_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+            trainacc, testacc, d_i, t_i, k_i, ds_i, dc_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedsophia':
-            trainacc, testacc, d_i, t_i, k_i = train_net_sophia(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+            trainacc, testacc, d_i, t_i, k_i, ds_i, dc_i = train_net_sophia(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         theta_list.append(t_i)
         d_list.append(d_i)
         n_i = len(train_dl_local.dataset)
         n_list.append(n_i)
         k_list.append(k_i)
+        drift_sums.append(ds_i)
+        drift_counts.append(dc_i)
         logger.info("net %d final test acc %f" % (net_id, testacc))
         avg_acc += testacc
 
@@ -1165,7 +1208,7 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
         logger.info("avg test acc %f" % avg_acc)
 
     nets_list = list(nets.values())
-    return nets_list, theta_list, d_list, n_list, k_list
+    return nets_list, theta_list, d_list, n_list, k_list, drift_sums, drift_counts
 
 
 def local_train_net_fednova(nets, selected, global_model, args, net_dataidx_map, test_dl=None, device="cpu", train_dl_cache=None):
@@ -1576,7 +1619,7 @@ if __name__ == '__main__':
                     nets[idx].load_state_dict(global_para)
 
             # 1. Run local training
-            _, theta_list, d_list, n_list, k_list = local_train_net_precond(
+            _, theta_list, d_list, n_list, k_list, drift_sums, drift_counts = local_train_net_precond(
                 nets, selected, global_model, args, net_dataidx_map, 
                 g_global=g_global, theta=theta, alg=args.alg, test_dl=test_dl_global, device=device, 
                 train_dl_cache=client_train_loaders, step = step
@@ -1584,6 +1627,19 @@ if __name__ == '__main__':
             
             # Number of active clients in this round
             n_selected = len(selected)
+
+            # 1b. Preconditioner drift (FedPAC Def. 1): mean block-wise spectral-norm
+            # distance of the tracked preconditioner states from the round-start
+            # global Theta^r, averaged over selected clients and observed local steps.
+            # Logged before the accuracy lines so the log's last line stays a
+            # 'Global Model Test accuracy' line (aggregate_logs.py relies on that).
+            drift_total = sum(drift_sums)
+            drift_steps = sum(drift_counts)
+            delta_d = None
+            if drift_steps > 0:
+                delta_d = drift_total / drift_steps
+                logger.info('>> Preconditioner Drift (Delta_D): %.6e (clients=%d, steps=%d)'
+                            % (delta_d, len(drift_sums), drift_steps))
             
             # 2. Aggregate client preconditioner states into Θ (Alg 2 line 16)
             new_theta = {}
@@ -1630,7 +1686,10 @@ if __name__ == '__main__':
 
             logger.info('>> Global Model Train accuracy: %f' % train_acc)
             logger.info('>> Global Model Test accuracy: %f' % test_acc)
-            round_bar.set_postfix(test_acc="%.4f" % test_acc)
+            if delta_d is not None:
+                round_bar.set_postfix(test_acc="%.4f" % test_acc, drift="%.2e" % delta_d)
+            else:
+                round_bar.set_postfix(test_acc="%.4f" % test_acc)
 
             # 7. Advance the global update counter by the steps clients actually ran
             # this round (min(K, batches available in E epochs) each), not by K itself:

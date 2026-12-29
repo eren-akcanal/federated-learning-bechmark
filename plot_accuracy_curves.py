@@ -59,6 +59,7 @@ EXPERIMENT_KEYS = ("noise",)
 
 ACC_LINE_RE = re.compile(r"Global Model Test accuracy:\s*([0-9]*\.?[0-9]+)\s*$")
 TRAIN_ACC_LINE_RE = re.compile(r"Global Model Train accuracy:\s*([0-9]*\.?[0-9]+)\s*$")
+DRIFT_LINE_RE = re.compile(r"Preconditioner Drift \(Delta_D\):\s*([0-9.eE+\-]+)")
 
 
 def parse_namespace(text):
@@ -97,9 +98,9 @@ def config_key(args):
 
 
 def round_accuracies(log_path):
-    """Return (test_accs, train_accs): one entry per communication round, in
-    order of appearance in the log."""
-    test_accs, train_accs = [], []
+    """Return (test_accs, train_accs, drifts): one entry per communication
+    round, in order of appearance in the log."""
+    test_accs, train_accs, drifts = [], [], []
     for line in log_path.read_text(errors="replace").splitlines():
         line = line.strip()
         test_match = ACC_LINE_RE.search(line)
@@ -109,11 +110,15 @@ def round_accuracies(log_path):
         train_match = TRAIN_ACC_LINE_RE.search(line)
         if train_match:
             train_accs.append(float(train_match.group(1)))
-    return test_accs, train_accs
+            continue
+        drift_match = DRIFT_LINE_RE.search(line)
+        if drift_match:
+            drifts.append(float(drift_match.group(1)))
+    return test_accs, train_accs, drifts
 
 
 def collect(log_root, optimizer):
-    """Walk the log tree and collect (args, seed, test_accs, train_accs, path)."""
+    """Walk the log tree and collect (args, seed, test_accs, train_accs, drifts, path)."""
     records, skipped_empty, skipped_no_args = [], [], []
     for log_path in sorted(log_root.rglob("*_log-*.log")):
         stem = log_path.name[:-len(".log")]
@@ -122,7 +127,7 @@ def collect(log_root, optimizer):
         if optimizer and not any(args_path.stem.startswith(name) for name in optimizer):
             continue
         try:
-            test_accs, train_accs = round_accuracies(log_path)
+            test_accs, train_accs, drifts = round_accuracies(log_path)
         except OSError as err:
             print("WARNING: cannot read {}: {}".format(log_path, err), file=sys.stderr)
             continue
@@ -138,7 +143,7 @@ def collect(log_root, optimizer):
             print("WARNING: cannot parse {}: {}".format(args_path, err), file=sys.stderr)
             skipped_no_args.append(log_path)
             continue
-        records.append((args, seed_of(args), test_accs, train_accs, log_path))
+        records.append((args, seed_of(args), test_accs, train_accs, drifts, log_path))
     return records, skipped_empty, skipped_no_args
 
 
@@ -167,11 +172,29 @@ def sort_key(groups):
 
 
 def run_accs(record, metric):
-    return record[2] if metric == "test" else record[3]
+    if metric == "test":
+        return record[2]
+    if metric == "drift":
+        return record[4]
+    return record[3]
 
 
 def metric_name(metric):
+    if metric == "drift":
+        return "Preconditioner drift (Delta_D)"
     return "Test" if metric == "test" else "Train"
+
+
+def axis_label(metric):
+    if metric == "drift":
+        return "Preconditioner drift (Delta_D)"
+    return "Global Model {} accuracy".format(metric_name(metric))
+
+
+def round_metric_title(metric):
+    if metric == "drift":
+        return "Preconditioner drift per communication round"
+    return "Global Model {} accuracy per communication round".format(metric_name(metric))
 
 
 def mean_std(values):
@@ -185,8 +208,7 @@ def mean_std(values):
 
 
 def print_report(groups, metric):
-    print("=== Per-round Global Model {} accuracy (configs identical except seed) ==="
-          .format(metric_name(metric)))
+    print("=== Per-round {} ===".format(round_metric_title(metric)))
     print()
     for key in sorted(groups, key=sort_key(groups)):
         runs = groups[key]
@@ -266,16 +288,17 @@ def comparison_plot_path(args, metric, out_dir, ext, used_names):
 def plot_group(runs, metric, out_path, split=False):
     """Plot one line per seed for a single configuration group."""
     args = runs[0][0]
-    name = metric_name(metric)
     fig, ax = plt.subplots(figsize=(8, 5))
-    for _, seed, test_accs, train_accs, _ in runs:
-        accs = test_accs if metric == "test" else train_accs
-        if not accs:
+    for record in runs:
+        values = run_accs(record, metric)
+        if not values:
             continue
-        ax.plot(range(1, len(accs) + 1), accs, linewidth=1.5,
-                label="seed {}".format(seed))
+        ax.plot(range(1, len(values) + 1), values, linewidth=1.5,
+                label="seed {}".format(record[1]))
+    if metric == "drift":
+        ax.set_yscale("log")
     ax.set_xlabel("Communication round")
-    ax.set_ylabel("Global Model {} accuracy".format(name))
+    ax.set_ylabel(axis_label(metric))
     scope = "{} / {} / {} / {}".format(args.get("model", "?"),
                                        args.get("dataset", "?"),
                                        args.get("partition", "?"),
@@ -283,7 +306,7 @@ def plot_group(runs, metric, out_path, split=False):
     if split:
         scope += " / " + " / ".join("{}={}".format(k, v)
                                     for k, v in experiment_values(args))
-    ax.set_title("Global Model {} accuracy per communication round\n{}".format(name, scope))
+    ax.set_title("{}\n{}".format(round_metric_title(metric), scope))
     ax.grid(True, alpha=0.3)
     ax.legend(loc="lower right")
     fig.savefig(out_path, dpi=200, bbox_inches="tight")
@@ -366,7 +389,6 @@ def plot_comparison(entries, labels, metric, out_path, band=True):
     optimizer configuration, best-performing drawn last and legend sorted
     best-first."""
     args = entries[0][1][0][0]
-    name = metric_name(metric)
     fig, ax = plt.subplots(figsize=(8, 5))
     # Draw worst -> best so the best curve sits on top; reverse for the legend.
     for index in sorted(range(len(entries)),
@@ -383,16 +405,17 @@ def plot_comparison(entries, labels, metric, out_path, band=True):
                             [m - s for m, s in zip(means, stds)],
                             [m + s for m, s in zip(means, stds)],
                             color=line.get_color(), alpha=0.15, linewidth=0)
+    if metric == "drift":
+        ax.set_yscale("log")
     ax.set_xlabel("Communication round")
-    ax.set_ylabel("Global Model {} accuracy".format(name))
+    ax.set_ylabel(axis_label(metric))
     scope = "{} / {} / {}".format(args.get("model", "?"),
                                   args.get("dataset", "?"),
                                   args.get("partition", "?"))
     extras = " / ".join("{}={}".format(k, v) for k, v in experiment_values(args))
     if extras:
         scope += " / " + extras
-    ax.set_title("Global Model {} accuracy per communication round\n"
-                 "(mean over seeds) {}".format(name, scope))
+    ax.set_title("{}\n(mean over seeds) {}".format(round_metric_title(metric), scope))
     ax.grid(True, alpha=0.3)
     handles, legend_labels = ax.get_legend_handles_labels()
     ax.legend(handles=handles[::-1], labels=legend_labels[::-1], loc="lower right")
@@ -401,8 +424,8 @@ def plot_comparison(entries, labels, metric, out_path, band=True):
 
 
 def print_comparison_report(buckets, metric):
-    print("=== Optimizer comparison: Global Model {} accuracy (seeds averaged per round) ==="
-          .format(metric_name(metric)))
+    print("=== Optimizer comparison: {} (seeds averaged per round) ==="
+          .format(round_metric_title(metric)))
     print()
     for plot_key in sorted(buckets):
         entries = buckets[plot_key]
@@ -442,18 +465,19 @@ def run_comparison(records, args, out_dir):
 
 
 def write_csv(records, csv_path):
-    fieldnames = ["log_file", "seed", "round", "test_acc", "train_acc"]
+    fieldnames = ["log_file", "seed", "round", "test_acc", "train_acc", "drift"]
     with open(csv_path, "w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=fieldnames)
         writer.writeheader()
-        for _, seed, test_accs, train_accs, log_path in records:
-            for idx in range(max(len(test_accs), len(train_accs))):
+        for _, seed, test_accs, train_accs, drifts, log_path in records:
+            for idx in range(max(len(test_accs), len(train_accs), len(drifts))):
                 writer.writerow({
                     "log_file": str(log_path),
                     "seed": seed,
                     "round": idx + 1,
                     "test_acc": test_accs[idx] if idx < len(test_accs) else "",
                     "train_acc": train_accs[idx] if idx < len(train_accs) else "",
+                    "drift": drifts[idx] if idx < len(drifts) else "",
                 })
     print("Per-round results written to {}".format(csv_path))
 
@@ -473,8 +497,10 @@ def main():
                              "per round")
     parser.add_argument("--no-band", action="store_true",
                         help="with --compare: hide the +/- std band around the averaged curves")
-    parser.add_argument("--metric", choices=("test", "train"), default="test",
-                        help="which Global Model accuracy to plot (default: test)")
+    parser.add_argument("--metric", choices=("test", "train", "drift"), default="test",
+                        help="which per-round metric to plot (default: test; "
+                             "'drift' = preconditioner drift Delta_D, requires "
+                             "--track_precond_drift runs)")
     parser.add_argument("--outdir", metavar="PATH", default="plots",
                         help="root directory for plots (default: plots)")
     parser.add_argument("--ext", metavar="EXT", default="png",
