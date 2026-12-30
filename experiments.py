@@ -16,7 +16,7 @@ from math import *
 import random
 import json
 
-from optimizer.muon import SingleDeviceMuonWithAuxAdam
+from optimizer.muon import SingleDeviceMuonWithAuxAdam, SingleDeviceFedMuon
 from optimizer.sophia import SophiaG
 from precond_drift import PrecondDriftTracker
 
@@ -41,7 +41,7 @@ def get_args():
     parser.add_argument('--epochs', type=int, default=5, help='number of local epochs')
     parser.add_argument('--n_parties', type=int, default=2,  help='number of workers in a distributed cluster')
     parser.add_argument('--alg', type=str, default='fedavg',
-                            help='fl algorithms: fedavg/fedprox/scaffold/fednova/moon')
+                            help='fl algorithms: fedavg/fedprox/scaffold/fednova/moon/fedmuon/fedmuonbc/fedadamw/fedsophia')
     parser.add_argument('--use_projection_head', type=bool, default=False, help='whether add an additional header to model or not (see MOON)')
     parser.add_argument('--out_dim', type=int, default=256, help='the output dimension for the projection layer')
     parser.add_argument('--loss', type=str, default='contrastive', help='for moon')
@@ -66,6 +66,9 @@ def get_args():
     parser.add_argument('--K', default=1000, type=int, help='#workers')
     parser.add_argument('--alpha', default=0.5, type=float, help=' for mom_step')
     parser.add_argument('--gamma', default=0.2, type=float, help=' for mom_step')
+    parser.add_argument('--ns_steps', default=5, type=int,
+                        help='number of Newton-Schulz iterations T for the LMO in fedmuonbc '
+                             '(0 = normalized gradient; paper Sec. 7.2)')
     parser.add_argument('--track_precond_drift', default=0, type=int,
                         help='log the preconditioner drift Delta_D (FedPAC Def. 1) after each '
                              'communication round for fedmuon/fedadamw/fedsophia (0 = off)')
@@ -992,6 +995,157 @@ def train_net_muon(net_id, net, global_net, train_dataloader, test_dataloader, e
     return train_acc, test_acc, delta_w, theta_out, K_actual, drift_sum, drift_count
 
 
+def train_net_fedmuonbc(net_id, net, global_net, train_dataloader, test_dataloader, epochs, lr, args_optimizer, args, c_global, client_ci, device):
+    """FedMuon local solver (Takezawa et al., arXiv:2509.26337, Algorithm 1).
+
+    Differs from the FedPAC-style train_net_muon in three ways: the momentum
+    M_i is the client's own persistent buffer (never averaged server-side),
+    the SCAFFOLD-style control variates C_i / C enter *inside* the LMO input
+    (line 9), and what gets uploaded is the end-of-round momentum snapshot
+    C_i^{r+1} = M_i^{r,K} (line 11) instead of a preconditioner Theta.
+    """
+
+    logger.info('Training network %s with FedMuon (bias-corrected LMO)' % str(net_id))
+
+    # RESTORE-ME: per-client pre-training evals -- logging only, not needed by the algorithm
+    train_acc = 0.0
+    test_acc = 0.0
+
+    logger.info('>> Pre-Training Training accuracy: {}'.format(train_acc))
+    logger.info('>> Pre-Training Test accuracy: {}'.format(test_acc))
+
+    # Load global weights into local model
+    net.load_state_dict(global_net.state_dict())
+    net.to(device)
+
+    client_ci = client_ci if client_ci is not None else {}
+    c_global = c_global if c_global is not None else {}
+
+    param_names = {id(p): n for n, p in net.named_parameters()}
+
+    # Control variates of Alg 1: C_i^r (client) and C^r (server). First
+    # participation / round 0 uses zeros (Theorem 2 init: C_i^(0) = M_i^(0,0),
+    # C^(0) = 0). Entries are moved to the compute device here once.
+    ci = {}
+    for n, p in net.named_parameters():
+        if client_ci.get('momentum_buffer', {}).get(n) is not None:
+            ci[n] = client_ci['momentum_buffer'][n].detach().clone().to(device)
+    cg = {}
+    for n, p in net.named_parameters():
+        if c_global.get('momentum_buffer', {}).get(n) is not None:
+            cg[n] = c_global['momentum_buffer'][n].detach().clone().to(device)
+
+    # Separate parameters for Muon (LMO) and momentum SGD
+    hidden_weights = [p for p in net.parameters() if p.ndim >= 2]
+    hidden_gains_biases = [p for p in net.parameters() if p.ndim < 2]
+
+    # Two stepsizes, as in the paper's tuning tables: Muon stepsize (args.lr)
+    # for the 2-D hidden weights, momentum-SGD stepsize (args.lg) for the
+    # scalar/vector parameters.
+    param_groups = [
+        dict(params=hidden_weights, use_muon=True,
+             lr=lr, weight_decay=0.01),
+        dict(params=hidden_gains_biases, use_muon=False,
+             lr=args.lg, weight_decay=0.01),
+    ]
+
+    optimizer = SingleDeviceFedMuon(param_groups, param_names=param_names,
+                                    alpha=args.alpha, ns_steps=args.ns_steps,
+                                    c_local=ci, c_global=cg)
+
+    # Momentum carry-over M_i^{r,0} <- M_i^{r-1,K} (Alg 1, line 6): seed every
+    # momentum buffer from the client's own snapshot (zeros on first
+    # participation). Note M_i^{r,0} equals C_i^{r}, so the correction is
+    # exactly zero at the first local step and grows within the round.
+    for group in optimizer.param_groups:
+        for p in group['params']:
+            param_name = param_names[id(p)]
+            optimizer.state[p]['momentum_buffer'] = get_theta_state(client_ci, 'momentum_buffer', param_name, p.data)
+
+    # Preconditioner-drift tracking (same protocol as fedmuon): reference =
+    # the round-start momentum M_i^{r,0}; only Muon blocks (ndim >= 2) tracked.
+    drift_tracker = None
+    if getattr(args, 'track_precond_drift', 0):
+        drift_tracker = PrecondDriftTracker(args.alg, net, optimizer,
+                                            every=getattr(args, 'precond_drift_every', 1))
+
+    criterion = nn.CrossEntropyLoss().to(device)
+
+    # Handle dataloader
+    if type(train_dataloader) == type([1]):
+        pass
+    else:
+        train_dataloader = [train_dataloader]
+    steps_available = epochs * sum(len(tmp) for tmp in train_dataloader)
+    K_actual = min(args.K, steps_available)
+
+    step = 0
+    total_loss = 0
+
+    # Training loop (Alg 1, lines 7-9). The control-variate correction is
+    # applied inside the optimizer's LMO input -- no additive post-step
+    # correction like the FedPAC-style g_global.
+    for epoch in range(epochs):
+        epoch_loss_collector = []
+        for tmp in train_dataloader:
+            for batch_idx, (data, target) in enumerate(tmp):
+                if step >= K_actual:
+                    break
+                step += 1
+                data, target = data.to(device), target.to(device).long()
+                optimizer.zero_grad()
+                output = net(data)
+                loss = criterion(output, target)
+                total_loss += loss.item() / K_actual
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(parameters=net.parameters(), max_norm=1)
+                optimizer.step()
+                if drift_tracker is not None:
+                    drift_tracker.observe(step)
+
+                epoch_loss_collector.append(loss.item())
+
+        if epoch_loss_collector:
+            epoch_loss = sum(epoch_loss_collector) / len(epoch_loss_collector)
+            logger.info('Epoch: %d Loss: %f' % (epoch, epoch_loss))
+
+    # Upload the end-of-round momentum snapshot C_i^{r+1} = M_i^{r,K}
+    # (Alg 1, line 11). This single snapshot serves both as the client
+    # control variate and as the momentum carry-over for its next
+    # participation. Returned in the theta_out slot so the
+    # local_train_net_precond plumbing is unchanged.
+    c_out = {}
+    for group in optimizer.param_groups:
+        for p in group['params']:
+            param_name = param_names[id(p)]
+            state = optimizer.state.get(p, None)
+            if state is None or 'momentum_buffer' not in state:
+                continue
+            c_out.setdefault('momentum_buffer', {})[param_name] = state['momentum_buffer'].clone().detach().to('cpu')
+
+    delta_w = {k: v.cpu() for k, v in net.state_dict().items()}
+    for k, v in net.state_dict().items():
+        delta_w[k] = v.cpu() - global_net.state_dict()[k].cpu()
+
+    # Compute norm for logging
+    norm = 0
+    for k, v in net.named_parameters():
+        if k in delta_w:
+            norm += torch.norm(delta_w[k], p=2)
+
+    # RESTORE-ME: per-client post-training evals -- logging only, not needed by the algorithm
+    train_acc = 0.0
+    test_acc = 0.0
+
+    logger.info('>> Training accuracy: {}'.format(train_acc))
+    logger.info('>> Test accuracy: {}'.format(test_acc))
+    logger.info(' ** Training complete **')
+
+    drift_sum = drift_tracker.drift_sum if drift_tracker is not None else 0.0
+    drift_count = drift_tracker.drift_count if drift_tracker is not None else 0
+    return train_acc, test_acc, delta_w, c_out, K_actual, drift_sum, drift_count
+
+
 def get_param_name(net, param):
     """Helper function to get parameter name from parameter object"""
     for name, p in net.named_parameters():
@@ -1153,7 +1307,7 @@ def local_train_net_scaffold(nets, selected, global_model, c_nets, c_global, arg
     nets_list = list(nets.values())
     return nets_list
 
-def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map, g_global, theta, alg, test_dl=None, device="cpu", train_dl_cache=None, step=None):
+def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map, g_global, theta, alg, test_dl=None, device="cpu", train_dl_cache=None, step=None, client_states=None, c_global=None):
     avg_acc = 0.0
 
     theta_list = []
@@ -1188,6 +1342,16 @@ def local_train_net_precond(nets, selected, global_model, args, net_dataidx_map,
 
         if alg == 'fedmuon':
             trainacc, testacc, d_i, t_i, k_i, ds_i, dc_i = train_net_muon(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
+        elif alg == 'fedmuonbc':
+            # FedMuon (arXiv:2509.26337): per-client momentum snapshot C_i and
+            # the server control variate C replace the shared theta/g_global.
+            ci_i = client_states[net_id] if client_states is not None else None
+            trainacc, testacc, d_i, t_i, k_i, ds_i, dc_i = train_net_fedmuonbc(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, c_global, ci_i, device)
+            # Persist this client's new snapshot C_i^{r+1} (Alg 1, line 11) so
+            # the server loop can form the line-17 differences and later rounds
+            # can warm-start from it. Side effect on the caller's dict.
+            if client_states is not None:
+                client_states[net_id] = t_i
         elif alg == 'fedadamw':
             trainacc, testacc, d_i, t_i, k_i, ds_i, dc_i = train_net_adamw(net_id, net, global_model, train_dl_local, test_dl, n_epoch, args.lr, args.optimizer, args, g_global, theta, device, step)
         elif alg == 'fedsophia':
@@ -1699,6 +1863,119 @@ if __name__ == '__main__':
             n_ran = len(k_list)
             avg_k = sum(k_list) / n_ran if n_ran else 0
             step = step + avg_k
+
+    elif args.alg == 'fedmuonbc':
+        # FedMuon (Takezawa et al., arXiv:2509.26337, Algorithm 1): SCAFFOLD-style
+        # control variates with the correction applied inside the LMO. Unlike the
+        # FedPAC-style fedmuon branch above, momenta are per-client and persistent
+        # (never averaged server-side), and there is no global theta / g_global /
+        # step counter -- the momentum EMA needs no bias correction.
+        logger.info("Initializing nets for FedMuon (bias-corrected LMO)")
+        nets, local_model_meta_data, layer_type = init_nets(args.net_config, args.dropout_p, args.n_parties, args)
+        global_models, global_model_meta_data, global_layer_type = init_nets(args.net_config, 0, 1, args)
+        global_model = global_models[0]
+
+        # FedMuon Alg 1 state:
+        #   client_ci[i] : client control variate C_i^r, equal to the momentum
+        #                  snapshot M_i^{r-1,K} from its last participation
+        #                  (None until the client participates the first time).
+        #   c_global     : server control variate C^r ({} = zeros before round 0).
+        client_ci = {i: None for i in range(args.n_parties)}
+        c_global = {}
+
+        round_bar = tqdm(range(args.comm_round), desc="%s/%s" % (args.dataset, args.partition), position=0, mininterval=1)
+        for round in round_bar:
+            logger.info("in comm round:" + str(round))
+
+            arr = np.arange(args.n_parties)
+            np.random.shuffle(arr)
+            selected = arr[:int(args.n_parties * args.sample)]
+
+            global_para = global_model.state_dict()
+            if round == 0:
+                if args.is_same_initial:
+                    for idx in selected:
+                        nets[idx].load_state_dict(global_para)
+            else:
+                for idx in selected:
+                    nets[idx].load_state_dict(global_para)
+
+            # Snapshot the pre-round C_i so the line-17 differences can be formed
+            # after local_train_net_precond refreshes client_ci with C_i^{r+1}.
+            old_ci = {net_id: client_ci[net_id] for net_id in selected}
+
+            # 1. Run local training (Alg 1, lines 5-12). The theta slot of the
+            #    return carries each client's end-of-round momentum snapshot
+            #    C_i^{r+1}; client_ci is refreshed in place by the wrapper.
+            nets_list, c_list, d_list, n_list, k_list, drift_sums, drift_counts = local_train_net_precond(
+                nets, selected, global_model, args, net_dataidx_map,
+                g_global=None, theta=None, alg=args.alg, test_dl=test_dl_global, device=device,
+                train_dl_cache=client_train_loaders, client_states=client_ci, c_global=c_global
+            )
+
+            # Number of sampled clients this round (S in Alg 1)
+            n_selected = len(selected)
+
+            # 1b. Preconditioner drift (same protocol as fedmuon): logged before
+            # the accuracy lines so the log's last line stays a 'Global Model Test
+            # accuracy' line (aggregate_logs.py relies on that).
+            drift_total = sum(drift_sums)
+            drift_steps = sum(drift_counts)
+            delta_d = None
+            if drift_steps > 0:
+                delta_d = drift_total / drift_steps
+                logger.info('>> Preconditioner Drift (Delta_D): %.6e (clients=%d, steps=%d)'
+                            % (delta_d, len(drift_sums), drift_steps))
+
+            # 2. Aggregate model updates (Alg 1, line 18):
+            #    X^{r+1} = (n-S)/n X^r + (1/n) sum_{i in S} X_i^{r,K}
+            # Implemented as X + (1/n) sum_i Delta_i since every selected client
+            # starts the round from X^r. Note the 1/n (not 1/n_selected) scaling.
+            sum_weights = {}
+            if len(d_list) > 0:
+                for k, val in d_list[0].items():
+                    sum_weights[k] = val / args.n_parties
+
+                for weight in d_list[1:]:
+                    for k, val in weight.items():
+                        sum_weights[k] += val / args.n_parties
+
+            global_model.to('cpu')
+            ps_w = global_model.state_dict()
+            for k in sum_weights.keys():
+                ps_w[k] = ps_w[k] + sum_weights[k]
+
+            global_model.load_state_dict(ps_w)
+            global_model.to(device)
+
+            # 3. Update the server control variate (Alg 1, line 17):
+            #    C^{r+1} = C^r + (1/S) sum_{i in S} (C_i^{r+1} - C_i^r)
+            # Non-sampled clients keep their C_i (line 14) -- client_ci entries
+            # were only refreshed for selected clients by the wrapper.
+            c_global_mb = c_global.setdefault('momentum_buffer', {})
+            for net_id in selected:
+                c_new_mb = client_ci[net_id].get('momentum_buffer', {})
+                c_old_mb = old_ci[net_id].get('momentum_buffer', {}) if old_ci[net_id] is not None else {}
+                for k, val in c_new_mb.items():
+                    diff = (val - c_old_mb[k]) if k in c_old_mb else val
+                    if k in c_global_mb:
+                        c_global_mb[k] = c_global_mb[k] + diff / n_selected
+                    else:
+                        c_global_mb[k] = diff / n_selected
+
+            # 4. Global Model Tracking and Verification
+            logger.info('global n_training: %d' % len(train_dl_global))
+            logger.info('global n_test: %d' % len(test_dl_global))
+
+            train_acc = compute_accuracy(global_model, train_dl_global, device=device)
+            test_acc, conf_matrix = compute_accuracy(global_model, test_dl_global, get_confusion_matrix=True, device=device)
+
+            logger.info('>> Global Model Train accuracy: %f' % train_acc)
+            logger.info('>> Global Model Test accuracy: %f' % test_acc)
+            if delta_d is not None:
+                round_bar.set_postfix(test_acc="%.4f" % test_acc, drift="%.2e" % delta_d)
+            else:
+                round_bar.set_postfix(test_acc="%.4f" % test_acc)
 
     elif args.alg == 'fednova':
         logger.info("Initializing nets")

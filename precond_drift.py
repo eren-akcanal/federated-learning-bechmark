@@ -14,7 +14,8 @@ is derived from (the paper's Fig. 3 / App. H.4 protocol):
                  input: update = M @ (M^T M)^(-1/2)). 4-D conv buffers are
                  viewed as (out, -1), exactly like muon_update in
                  optimizer/muon.py. Per-block distance = spectral norm of the
-                 difference matrix.
+                 difference matrix. fedmuonbc (FedMuon, arXiv:2509.26337)
+                 tracks the same state.
     fedadamw  -> exp_avg_sq, which defines diag(1/(sqrt(v)+eps)). Per-block
                  distance = max-abs of the elementwise difference (the spectral
                  norm of a diagonal block is its largest diagonal entry).
@@ -69,7 +70,7 @@ class PrecondDriftTracker:
 
     def _state_name(self, p):
         """The preconditioner-defining optimizer state for parameter p."""
-        if self.alg == 'fedmuon':
+        if self.alg in ('fedmuon', 'fedmuonbc'):
             return 'momentum_buffer' if p.ndim >= 2 else None
         if self.alg == 'fedadamw':
             return 'exp_avg_sq'
@@ -79,7 +80,7 @@ class PrecondDriftTracker:
 
     def _block_distance(self, ref, cur):
         """Distance ||P_b - P^r_b|| for one parameter block."""
-        if self.alg == 'fedmuon':
+        if self.alg in ('fedmuon', 'fedmuonbc'):
             if cur.ndim == 4:
                 # Same view as muon_update (optimizer/muon.py): conv filters
                 # are orthogonalized as (out_channels, -1) matrices.

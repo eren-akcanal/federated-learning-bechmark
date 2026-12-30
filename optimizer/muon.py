@@ -130,6 +130,107 @@ class SingleDeviceMuon(torch.optim.Optimizer):
         return loss
 
 
+class SingleDeviceFedMuon(torch.optim.Optimizer):
+    """
+    FedMuon local optimizer (Takezawa et al., arXiv:2509.26337, Algorithm 1).
+
+    Implements the client-side update of FedMuon, which applies a
+    SCAFFOLD-style control-variate correction *inside* the LMO input so that
+    the orthogonalized direction estimates the full gradient instead of the
+    (biased) local one. Per local step:
+
+        M <- (1 - alpha) M + alpha grad            (Alg 1, line 8)
+        G <- M - c_local + c_global                (bias-corrected momentum)
+        X <- X - lr * update(G)                    (Alg 1, line 9)
+
+    where update(G) is the (approximate) LMO for the Muon blocks (2-D hidden
+    weights, spectral norm, solved by Newton-Schulz iteration with per-layer
+    spectral scaling) and plain G for the remaining scalar/vector parameters,
+    which the paper trains with momentum SGD (its tuning table has a separate
+    "Stepsize of Momentum SGD").
+
+    ``c_local`` / ``c_global`` are the client and server control variates
+    C_i^(r) and C^(r), dicts keyed by parameter name; missing entries are
+    treated as zeros. ``param_names`` maps id(param) -> name (built with
+    ``{id(p): n for n, p in net.named_parameters()}``).
+
+    Momentum buffers are persistent per client across communication rounds:
+    the caller seeds them from the client's snapshot M_i^{r-1,K} (which also
+    equals C_i^(r)) and reads back the end-of-round snapshot C_i^{r+1} =
+    M_i^{r,K}. The algorithm needs no step counter or bias correction.
+    """
+
+    def __init__(self, param_groups, param_names, alpha=0.5, ns_steps=5,
+                 c_local=None, c_global=None):
+        for group in param_groups:
+            assert "use_muon" in group
+            if group["use_muon"]:
+                # defaults
+                group["lr"] = group.get("lr", 0.02)
+                group["weight_decay"] = group.get("weight_decay", 0)
+                assert set(group.keys()) == set(["params", "lr", "weight_decay", "use_muon"])
+            else:
+                # defaults
+                group["lr"] = group.get("lr", 0.1)
+                group["weight_decay"] = group.get("weight_decay", 0)
+                assert set(group.keys()) == set(["params", "lr", "weight_decay", "use_muon"])
+        super().__init__(param_groups, dict(alpha=alpha, ns_steps=ns_steps))
+        self.param_names = param_names
+        self.c_local = c_local if c_local is not None else {}
+        self.c_global = c_global if c_global is not None else {}
+
+    @torch.no_grad()
+    def step(self, closure=None):
+
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is None:
+                    # continue
+                    p.grad = torch.zeros_like(p)  # Force synchronization
+                name = self.param_names.get(id(p))
+                state = self.state[p]
+                if len(state) == 0:
+                    state["momentum_buffer"] = torch.zeros_like(p)
+                # M <- (1 - alpha) M + alpha g  (Alg 1, line 8; no nesterov)
+                buf = state["momentum_buffer"]
+                buf.mul_(1 - group["alpha"]).add_(p.grad, alpha=group["alpha"])
+                # G = M - C_i + C  (bias-corrected momentum; Alg 1, line 9 input)
+                ci = self.c_local.get(name) if name is not None else None
+                cg = self.c_global.get(name) if name is not None else None
+                if ci is None and cg is None:
+                    G = buf
+                else:
+                    G = buf.clone()
+                    if ci is not None:
+                        G = G - ci
+                    if cg is not None:
+                        G = G + cg
+
+                p.mul_(1 - group["lr"] * group["weight_decay"])
+                if group["use_muon"] and p.ndim >= 2:
+                    # LMO over the spectral-norm unit ball, approximated by
+                    # Newton-Schulz (paper Sec. 6). steps=0 degenerates to the
+                    # normalized gradient -G/||G||_F, which Theorem 3 shows
+                    # still converges. Conv filters are viewed as (out, -1).
+                    if G.ndim == 4:
+                        G_mat = G.view(len(G), -1)
+                    else:
+                        G_mat = G
+                    update = zeropower_via_newtonschulz5(G_mat, steps=group["ns_steps"])
+                    update = update * max(1, G_mat.size(-2) / G_mat.size(-1)) ** 0.5
+                    p.add_(update.reshape(p.shape), alpha=-group["lr"])
+                else:
+                    # momentum SGD on the corrected direction
+                    p.add_(G, alpha=-group["lr"])
+
+        return loss
+
+
 def adam_update(grad, buf1, buf2, step, betas, eps):
     buf1.lerp_(grad, 1 - betas[0])
     buf2.lerp_(grad.square(), 1 - betas[1])
